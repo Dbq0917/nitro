@@ -40,6 +40,7 @@ import type {
 import type { CommonJSOptions } from "./_bundler.ts";
 import type { RollupConfig } from "./build.ts";
 import type { NormalizedRouteRules, RouteRuleConfig } from "./route-rules.ts";
+import type { PrerenderCacheOptions } from "./prerender.ts";
 import type { JsonValue, OptionalDepType, SerializableOptions } from "./_utils.ts";
 
 /**
@@ -802,6 +803,22 @@ export interface NitroOptions extends PresetOptions {
     ignoreUnprefixedPublicAssets?: boolean;
     /** Explicit list of routes to prerender. */
     routes?: string[];
+    /**
+     * Incremental prerender cache.
+     *
+     * When enabled, Nitro persists every successfully prerendered route — its
+     * output file, content hash and the links it references — and reuses the
+     * artifacts on later runs instead of fetching routes that are still up to
+     * date. New routes, routes that failed in a previous run, explicitly
+     * invalidated routes (and the pages linking to them) and routes whose
+     * `getKey` fingerprint changed are rendered again.
+     *
+     * Defaults to `false`, which keeps the classic full prerender on every
+     * run.
+     *
+     * @see https://nitro.build/docs/prerendering#incremental-prerendering
+     */
+    cache?: boolean | PrerenderCacheOptions;
   };
 
   // Build

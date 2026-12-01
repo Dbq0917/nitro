@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { defu } from "defu";
 import mime from "mime";
@@ -19,8 +18,10 @@ import {
   formatPrerenderRoute,
   getLinkParents,
   matchesIgnorePattern,
+  restoreLinkParents,
 } from "./utils.ts";
 import { getPrerenderMeta } from "./_meta.ts";
+import { PrerenderCache, hashContents } from "./_cache.ts";
 import { scanUnprefixedPublicAssets } from "../build/assets.ts";
 import { toRequest } from "h3";
 import { EnvServer } from "env-runner";
@@ -55,6 +56,13 @@ export async function prerender(nitro: Nitro) {
     } else {
       return;
     }
+  }
+
+  // Incremental cache of the previous prerender round (opt-in via `prerender.cache`).
+  const prerenderCache = await PrerenderCache.create(nitro, nitro.options.prerender.cache);
+  if (prerenderCache) {
+    prerenderCache.seedRoutes(routes);
+    await prerenderCache.plan(routes);
   }
 
   // Build with prerender preset
@@ -211,6 +219,65 @@ export async function prerender(nitro: Nitro) {
     return true;
   };
 
+  const reuseCachedRoute = async (route: string): Promise<PrerenderRoute | undefined> => {
+    const cache = prerenderCache!;
+    const entry = cache.entry(route)!;
+    const filePath = join(nitro.options.output.publicDir, entry.fileName);
+    const fileKey = outputKey(filePath);
+    const claimed = outputByFile.get(fileKey);
+
+    if (claimed && claimed.hash !== entry.hash) {
+      nitro.logger.warn(
+        `Routes \`${claimed.route}\` and \`${route}\` both prerender to \`${entry.fileName}\` with different contents. Keeping the output of \`${claimed.route}\`.`
+      );
+      const _route: PrerenderRoute = {
+        route,
+        fileName: entry.fileName,
+        contentType: entry.contentType,
+        cached: true,
+        skip: true,
+      };
+      await nitro.hooks.callHook("prerender:route", _route);
+      nitro.logger.log(formatPrerenderRoute(_route));
+      return _route;
+    }
+
+    const artifactIsCurrent = await cache.isArtifactCurrent(nitro.options.output.publicDir, entry);
+    if (!artifactIsCurrent) {
+      const blob = await cache.readBlob(entry.hash);
+      if (!blob) {
+        // Neither the output file nor the cached bytes are available: render it.
+        return undefined;
+      }
+      await cache.restoreArtifact(filePath, blob);
+    }
+
+    if (!claimed) {
+      outputByFile.set(fileKey, { route, hash: entry.hash });
+    }
+
+    const _route: PrerenderRoute = {
+      route,
+      fileName: entry.fileName,
+      contentType: entry.contentType,
+      cached: true,
+      generateTimeMS: 0,
+    };
+    nitro._prerenderedRoutes!.push(_route);
+    cache.noteCached();
+
+    // Replay the persisted link graph so linked routes stay in the plan.
+    for (const link of entry.links ?? []) {
+      if (canPrerender(link) && !routes.has(link)) {
+        routes.add(link);
+      }
+    }
+
+    await nitro.hooks.callHook("prerender:route", _route);
+    nitro.logger.log(formatPrerenderRoute(_route));
+    return _route;
+  };
+
   const generateRoute = async (route: string) => {
     const start = Date.now();
 
@@ -227,6 +294,15 @@ export async function prerender(nitro: Nitro) {
       return;
     }
     generatedRoutes.add(route);
+
+    // Incremental mode: reuse the previous round's artifact for routes that are
+    // cached and not affected by this run's invalidation/fingerprint changes.
+    if (prerenderCache?.canReuse(route)) {
+      const cachedRoute = await reuseCachedRoute(route);
+      if (cachedRoute) {
+        return cachedRoute;
+      }
+    }
 
     // Create result object
     const _route: PrerenderRoute = { route };
@@ -317,6 +393,7 @@ export async function prerender(nitro: Nitro) {
     if (_route.skip || _route.error) {
       await nitro.hooks.callHook("prerender:route", _route);
       nitro.logger.log(formatPrerenderRoute(_route));
+      prerenderCache?.forget(route);
       dataBuff = undefined; // Free memory
       return _route;
     }
@@ -345,6 +422,7 @@ export async function prerender(nitro: Nitro) {
     }
 
     // Crawl route links
+    const routeLinks: string[] = [];
     if (!_route.error) {
       const crawlLinks =
         (nitro.options.prerender.crawlLinks ?? false) &&
@@ -359,12 +437,29 @@ export async function prerender(nitro: Nitro) {
       for (const _link of extractedLinks) {
         // Crawled links include `baseURL`, while routes (and `ignore` patterns) are relative to it
         const link = withoutBase(_link, nitro.options.baseURL);
+        routeLinks.push(link);
         if (canPrerender(link) && !routes.has(link)) {
           if (link !== _link) {
             crawledLinkPaths.set(link, _link);
           }
           routes.add(link);
         }
+      }
+    }
+
+    if (prerenderCache) {
+      if (!_route.skip && _route.fileName) {
+        await prerenderCache.remember({
+          route,
+          fileName: _route.fileName,
+          hash: hashContents(dataBuff!),
+          contentType: _route.contentType,
+          links: routeLinks,
+          data: dataBuff!,
+        });
+      } else {
+        // Skipped routes never count as generated and must not be reused later.
+        prerenderCache.forget(route);
       }
     }
 
@@ -382,11 +477,18 @@ export async function prerender(nitro: Nitro) {
   );
 
   clearLinkParents();
+  if (prerenderCache) {
+    restoreLinkParents(
+      Object.values(prerenderCache.manifest.routes).map((entry) => [entry.route, entry.links ?? []])
+    );
+  }
 
   await runParallel(routes, generateRoute, {
     concurrency: nitro.options.prerender.concurrency || 1,
     interval: nitro.options.prerender.interval,
   });
+
+  await prerenderCache?.flush();
 
   await prerenderer.close();
 
@@ -422,7 +524,11 @@ export async function prerender(nitro: Nitro) {
 
   const prerenderTimeInMs = Date.now() - prerenderStartTime;
   nitro.logger.info(
-    `Prerendered ${nitro._prerenderedRoutes.length} routes in ${prerenderTimeInMs / 1000} seconds`
+    `Prerendered ${nitro._prerenderedRoutes.length} routes in ${prerenderTimeInMs / 1000} seconds${
+      prerenderCache
+        ? ` (${prerenderCache.cachedCount} reused from cache, ${prerenderCache.renderedCount} rendered)`
+        : ""
+    }`
   );
 
   if (nitro.options.compressPublicAssets) {
@@ -501,10 +607,6 @@ function missingRendererHint(nitro: Nitro): string {
     return " No Vite SSR entry was detected. If the app renders HTML, place `entry-server` in `app/`, `src/` or the project root, or set `environments.ssr.build.rollupOptions.input` in the Vite config.";
   }
   return " No `renderer` is configured. Check that the app has a route or renderer able to serve the prerendered routes.";
-}
-
-function hashContents(data: Buffer): string {
-  return createHash("sha256").update(data).digest("hex");
 }
 
 function formatFailedRoutes(failedRoutes: Set<PrerenderRoute>) {

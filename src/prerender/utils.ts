@@ -92,8 +92,27 @@ export function clearLinkParents() {
   linkParents.clear();
 }
 
+/**
+ * Rebuild the in-memory link-parent graph from a persisted prerender cache
+ * (edges are `parent route -> linked routes`), so error reporting also covers
+ * routes whose referrers were reused from the cache instead of rendered.
+ */
+export function restoreLinkParents(edges: Array<[string, string[]]>): void {
+  for (const [from, links] of edges) {
+    for (const link of links) {
+      const _parents = linkParents.get(link);
+      if (_parents) {
+        _parents.add(from);
+      } else {
+        linkParents.set(link, new Set([from]));
+      }
+    }
+  }
+}
+
 export function formatPrerenderRoute(route: PrerenderRoute) {
-  let str = `  ├─ ${route.route} (${route.generateTimeMS}ms)`;
+  const timing = route.cached ? colors.gray("cached") : `${route.generateTimeMS}ms`;
+  let str = `  ├─ ${route.route} (${timing})`;
 
   if (route.error) {
     const parents = route.linkedFrom;
