@@ -1,28 +1,31 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { closeHookMock, cronMock, cronStopMock, virtualTasks, runTaskMock } = vi.hoisted(() => {
-  const cronStopMock = vi.fn();
-  const runTaskMock = vi.fn();
-  return {
-    virtualTasks: {
-      scheduleRunner: true,
-      tasks: {
-        test: {
-          resolve: async () => ({ run: runTaskMock }),
-        },
-        other: {
-          resolve: async () => ({ run: runTaskMock }),
-        },
-      } as Record<string, any>,
-    },
-    closeHookMock: vi.fn((..._args: any[]) => vi.fn()),
-    cronMock: vi.fn(function () {
-      return { stop: cronStopMock };
-    }),
-    cronStopMock,
-    runTaskMock,
-  };
-});
+const { closeHookMock, cronMock, cronStopMock, virtualTasks, runTaskMock, kvStorage } = vi.hoisted(
+  () => {
+    const cronStopMock = vi.fn();
+    const runTaskMock = vi.fn();
+    return {
+      kvStorage: new Map<string, unknown>(),
+      virtualTasks: {
+        scheduleRunner: true,
+        tasks: {
+          test: {
+            resolve: async () => ({ run: runTaskMock }),
+          },
+          other: {
+            resolve: async () => ({ run: runTaskMock }),
+          },
+        } as Record<string, any>,
+      },
+      closeHookMock: vi.fn((..._args: any[]) => vi.fn()),
+      cronMock: vi.fn(function () {
+        return { stop: cronStopMock };
+      }),
+      cronStopMock,
+      runTaskMock,
+    };
+  }
+);
 
 vi.mock("croner", () => ({ Cron: cronMock }));
 vi.mock("../../src/runtime/internal/app.ts", () => ({
@@ -40,6 +43,15 @@ vi.mock("#nitro/virtual/tasks", () => ({
   get tasks() {
     return virtualTasks.tasks;
   },
+}));
+vi.mock("../../src/runtime/internal/kv.ts", () => ({
+  useKV: () => ({
+    getItem: async (key: string) => kvStorage.get(key) ?? null,
+    setItem: async (key: string, value: unknown) => {
+      kvStorage.set(key, value);
+    },
+    getKeys: async (base = "") => [...kvStorage.keys()].filter((key) => key.startsWith(base)),
+  }),
 }));
 
 import { startScheduleRunner } from "../../src/runtime/internal/task.ts";
@@ -270,6 +282,64 @@ describe("shutdown hook", () => {
 
     abort();
     expect(consoleWarn).toHaveBeenCalledWith(expect.stringContaining("`test`"));
+  });
+});
+
+describe("task history", () => {
+  beforeEach(() => {
+    kvStorage.clear();
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function importTaskHistory() {
+    return await import("../../src/runtime/internal/task-history.ts");
+  }
+
+  it("does not lose concurrent appends for the same task", async () => {
+    const { appendTaskHistory, getTaskHistory } = await importTaskHistory();
+    kvStorage.set("history:test", { time: 1000, success: true });
+    const runs = Array.from({ length: 20 }, (_, index) => ({
+      name: "test",
+      start: 2000 + index,
+      end: 2001 + index,
+      result: index,
+      success: true,
+    }));
+
+    await Promise.all(runs.map((run) => appendTaskHistory("test", run)));
+
+    const history = await getTaskHistory("test");
+    expect(history).toHaveLength(runs.length + 1);
+    expect(history[0]).toMatchObject({ name: "test", start: 1000, end: 1000, success: true });
+    expect(history.slice(1).map((run) => run.result)).toEqual(runs.map((run) => run.result));
+  });
+
+  it("only trims the oldest completed runs when the limit is exceeded", async () => {
+    const { appendTaskHistory, beginTaskRun, getTaskHistory, TASK_HISTORY_LIMIT } =
+      await importTaskHistory();
+    const running = beginTaskRun("test", 10_000);
+
+    for (let index = 0; index < TASK_HISTORY_LIMIT + 5; index++) {
+      await appendTaskHistory("test", {
+        name: "test",
+        start: index,
+        end: index + 1,
+        result: index,
+        success: true,
+      });
+    }
+
+    const history = await getTaskHistory("test");
+    expect(history).toHaveLength(TASK_HISTORY_LIMIT);
+    expect(history.some((run) => run.result === 0)).toBe(false);
+    expect(history.at(-1)).toMatchObject({ name: "test", start: 10_000 });
+    expect(history.at(-1)).not.toHaveProperty("end");
+    expect(history.at(-2)).toMatchObject({ result: TASK_HISTORY_LIMIT + 4 });
+    expect(running).toMatchObject({ start: 10_000 });
   });
 });
 

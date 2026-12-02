@@ -9,6 +9,7 @@ import type {
   TaskResult,
 } from "nitro/types";
 import { useNitroApp, useNitroHooks } from "./app.ts";
+import { beginTaskRun, finishTaskRun } from "./task-history.ts";
 import { scheduledTasks, scheduleRunner, tasks } from "#nitro/virtual/tasks";
 
 /** @experimental */
@@ -48,12 +49,18 @@ export async function runTask<RT = unknown>(
   }
 
   const taskEvent: TaskEvent = { name, payload, context };
+  const run = beginTaskRun(name);
   const running = tasks[name].resolve().then((handler) => (handler as Task<RT>).run(taskEvent));
   __runningTasks__[name] = running;
   __shutdownWaitUntil__?.(running.catch(() => {}));
 
   try {
-    return await running;
+    const result = await running;
+    await finishTaskRun(run, { success: true, result: result?.result });
+    return result;
+  } catch (error) {
+    await finishTaskRun(run, { success: false, error: errorMessage(error) });
+    throw error;
   } finally {
     delete __runningTasks__[name];
   }
@@ -150,4 +157,8 @@ function warnRunningTasks(): void {
   if (names.length > 0) {
     console.warn(`[nitro] Tasks still running after the shutdown timeout: ${names.join(", ")}`);
   }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

@@ -27,6 +27,16 @@ export interface TaskResult<RT = unknown> {
 }
 
 /** @experimental */
+export interface TaskRun<RT = unknown> {
+  name: string;
+  start: number;
+  end?: number;
+  result?: RT;
+  success?: boolean;
+  error?: string;
+}
+
+/** @experimental */
 export interface Task<RT = unknown> {
   meta?: TaskMeta;
   run(event: TaskEvent): MaybePromise<TaskResult<RT>>;
