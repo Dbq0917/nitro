@@ -9,6 +9,7 @@ import type {
   TaskResult,
 } from "nitro/types";
 import { useNitroApp, useNitroHooks } from "./app.ts";
+import { getTaskRunKey } from "./task-key.ts";
 import { scheduledTasks, scheduleRunner, tasks } from "#nitro/virtual/tasks";
 
 /** @experimental */
@@ -21,7 +22,12 @@ export function defineTask<RT = unknown>(def: Task<RT>): Task<RT> {
   return def;
 }
 
-const __runningTasks__: { [name: string]: Promise<TaskResult<any>> | undefined } = {};
+type RunningTask = {
+  name: string;
+  promise: Promise<TaskResult<any>>;
+};
+
+const __runningTasks__ = new Map<string, RunningTask>();
 let __shutdownWaitUntil__: NitroShutdownContext["waitUntil"] | undefined;
 
 /** @experimental */
@@ -29,8 +35,10 @@ export async function runTask<RT = unknown>(
   name: string,
   { payload = {}, context = {} }: { payload?: TaskPayload; context?: TaskContext } = {}
 ): Promise<TaskResult<RT>> {
-  if (__runningTasks__[name]) {
-    return __runningTasks__[name];
+  const runKey = getTaskRunKey(name, payload, context);
+  const runningTask = __runningTasks__.get(runKey);
+  if (runningTask) {
+    return runningTask.promise as Promise<TaskResult<RT>>;
   }
 
   if (!(name in tasks)) {
@@ -49,13 +57,13 @@ export async function runTask<RT = unknown>(
 
   const taskEvent: TaskEvent = { name, payload, context };
   const running = tasks[name].resolve().then((handler) => (handler as Task<RT>).run(taskEvent));
-  __runningTasks__[name] = running;
+  __runningTasks__.set(runKey, { name, promise: running });
   __shutdownWaitUntil__?.(running.catch(() => {}));
 
   try {
     return await running;
   } finally {
-    delete __runningTasks__[name];
+    __runningTasks__.delete(runKey);
   }
 }
 
@@ -75,7 +83,7 @@ export function startScheduleRunner({
     hooks.hook("shutdown", ({ waitUntil, signal }) => {
       stopCronJobs(cronJobs);
       __shutdownWaitUntil__ = waitUntil;
-      waitUntil(Promise.allSettled(Object.values(__runningTasks__)));
+      waitUntil(Promise.allSettled([...__runningTasks__.values()].map((task) => task.promise)));
       signal.addEventListener("abort", warnRunningTasks, { once: true });
     }),
   ];
@@ -146,7 +154,9 @@ function stopCronJobs(cronJobs: Cron[]): void {
 }
 
 function warnRunningTasks(): void {
-  const names = Object.keys(__runningTasks__).map((name) => `\`${name}\``);
+  const names = [...new Set([...__runningTasks__.values()].map((task) => task.name))].map(
+    (name) => `\`${name}\``
+  );
   if (names.length > 0) {
     console.warn(`[nitro] Tasks still running after the shutdown timeout: ${names.join(", ")}`);
   }

@@ -148,6 +148,91 @@ describe("startScheduleRunner", () => {
   });
 });
 
+describe("task", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.resetModules();
+    virtualTasks.scheduleRunner = true;
+  });
+
+  afterEach(() => {
+    runTaskMock.mockReset();
+    vi.restoreAllMocks();
+  });
+
+  it("deduplicates concurrent runs by name plus a stable payload and context digest", async () => {
+    const orderRun = deferred();
+    const dateRun = deferred();
+    const contextRun = deferred();
+    runTaskMock
+      .mockImplementationOnce((event: { payload: { orderNo: string } }) =>
+        orderRun.promise.then(() => ({ result: `order:${event.payload.orderNo}` }))
+      )
+      .mockImplementationOnce((event: { payload: { date: string } }) =>
+        dateRun.promise.then(() => ({ result: `date:${event.payload.date}` }))
+      )
+      .mockImplementationOnce((event: { context: { trace: string } }) =>
+        contextRun.promise.then(() => ({ result: `context:${event.context.trace}` }))
+      );
+
+    const { runTask } = await import("../../src/runtime/internal/task.ts");
+
+    // Equal data with different key insertion order and equal context share one run.
+    const orderA = runTask<{ result: string }>("test", {
+      payload: { orderNo: "ORD-1", batch: "orders" },
+      context: { trace: "same" },
+    });
+    const orderB = runTask<{ result: string }>("test", {
+      payload: { batch: "orders", orderNo: "ORD-1" },
+      context: { trace: "same" },
+    });
+    await vi.waitFor(() => expect(runTaskMock).toHaveBeenCalledTimes(1));
+
+    // The other button: same task name but a different payload runs on its own.
+    const dateA = runTask<{ result: string }>("test", {
+      payload: { date: "2026-12-03", batch: "dates" },
+      context: { trace: "same" },
+    });
+    await vi.waitFor(() => expect(runTaskMock).toHaveBeenCalledTimes(2));
+
+    // The digest covers context too: same payload, different context is another run.
+    const contextA = runTask<{ result: string }>("test", {
+      payload: { orderNo: "ORD-1", batch: "orders" },
+      context: { trace: "other" },
+    });
+    await vi.waitFor(() => expect(runTaskMock).toHaveBeenCalledTimes(3));
+
+    expect(runTaskMock.mock.calls.map(([event]) => event.payload)).toEqual([
+      { orderNo: "ORD-1", batch: "orders" },
+      { date: "2026-12-03", batch: "dates" },
+      { orderNo: "ORD-1", batch: "orders" },
+    ]);
+
+    orderRun.resolve();
+    await expect(orderA).resolves.toEqual({ result: "order:ORD-1" });
+    await expect(orderB).resolves.toEqual({ result: "order:ORD-1" });
+
+    dateRun.resolve();
+    await expect(dateA).resolves.toEqual({ result: "date:2026-12-03" });
+
+    contextRun.resolve();
+    await expect(contextA).resolves.toEqual({ result: "context:other" });
+    expect(runTaskMock).toHaveBeenCalledTimes(3);
+
+    // The in-flight entry is released once settled, so the same call runs again.
+    runTaskMock.mockImplementationOnce((event: { payload: { orderNo: string } }) =>
+      Promise.resolve({ result: `again:${event.payload.orderNo}` })
+    );
+    await expect(
+      runTask<{ result: string }>("test", {
+        payload: { orderNo: "ORD-1", batch: "orders" },
+        context: { trace: "same" },
+      })
+    ).resolves.toEqual({ result: "again:ORD-1" });
+    expect(runTaskMock).toHaveBeenCalledTimes(4);
+  });
+});
+
 describe("shutdown hook", () => {
   beforeEach(() => {
     vi.stubEnv("TEST", "");
@@ -270,6 +355,43 @@ describe("shutdown hook", () => {
 
     abort();
     expect(consoleWarn).toHaveBeenCalledWith(expect.stringContaining("`test`"));
+  });
+
+  it("waits for same-name runs with different payload digests and reports the name", async () => {
+    const orderBatch = deferred();
+    const dateBatch = deferred();
+    runTaskMock
+      .mockImplementationOnce(() => orderBatch.promise)
+      .mockImplementationOnce(() => dateBatch.promise);
+    const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { runTask, shutdown, abort } = await setup();
+
+    runTask("test", { payload: { mode: "order", orderNo: "ORD-1" } });
+    await vi.waitFor(() => expect(runTaskMock).toHaveBeenCalledTimes(1));
+
+    let isDone = false;
+    const done = shutdown().then(() => {
+      isDone = true;
+    });
+    await sleep();
+    expect(isDone).toBe(false);
+
+    // The second request crosses while shutdown is draining: same name, other payload.
+    runTask("test", { payload: { mode: "date", date: "2026-12-03" } });
+    await vi.waitFor(() => expect(runTaskMock).toHaveBeenCalledTimes(2));
+
+    abort();
+    expect(consoleWarn).toHaveBeenCalledWith(
+      "[nitro] Tasks still running after the shutdown timeout: `test`"
+    );
+
+    orderBatch.resolve();
+    await sleep();
+    expect(isDone).toBe(false);
+
+    dateBatch.resolve();
+    await done;
+    expect(isDone).toBe(true);
   });
 });
 
