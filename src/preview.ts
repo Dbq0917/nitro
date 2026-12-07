@@ -8,6 +8,12 @@ import { basename, dirname, join, resolve } from "pathe";
 import { proxyFetch, proxyUpgrade, type ProxyUpgradeOptions } from "httpxy";
 import { prettyPath } from "./utils/fs.ts";
 import { getBuildInfo } from "./build/info.ts";
+import {
+  installShutdownSignals,
+  registerShutdownSignalAction,
+  type ShutdownSignalAction,
+  unregisterShutdownSignalAction,
+} from "./utils/shutdown.ts";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 
@@ -184,16 +190,13 @@ async function runPreviewCommand(opts: {
     }
   };
 
-  const signals = ["SIGINT", "SIGHUP"] as const;
-  for (const sig of signals) {
-    process.once(sig, killChild);
-  }
+  const killChildAction: ShutdownSignalAction = (signal) => killChild(signal);
+  registerShutdownSignalAction(killChildAction, { key: `preview:kill:${child.pid}` });
+  installShutdownSignals();
 
   const exited = new Promise<void>((resolve) => {
     child.once("exit", (code) => {
-      for (const sig of signals) {
-        process.off(sig, killChild);
-      }
+      unregisterShutdownSignalAction(killChildAction, { key: `preview:kill:${child.pid}` });
       if (code && code !== 0) {
         consola.error(`[nitro] Preview server exited with code ${code}`);
       }

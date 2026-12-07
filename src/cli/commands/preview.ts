@@ -2,6 +2,7 @@ import { defineCommand } from "citty";
 import { resolve } from "pathe";
 import { commonArgs } from "../common.ts";
 import { applyPreviewDotEnv, startPreview } from "../../preview.ts";
+import { installShutdownSignals, registerShutdownSignalAction } from "../../utils/shutdown.ts";
 import { serve } from "srvx";
 import { loggerMiddleware } from "srvx/log";
 
@@ -45,10 +46,14 @@ export default defineCommand({
       });
     }
 
-    process.on("SIGINT", async () => {
-      await server.close();
-      await preview.close();
-      process.exit(0);
-    });
+    registerShutdownSignalAction(
+      async () => {
+        await server.close();
+        await preview.close();
+        process.exit(0);
+      },
+      { key: "preview:close" }
+    );
+    installShutdownSignals();
   },
 });

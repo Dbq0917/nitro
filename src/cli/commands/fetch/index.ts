@@ -6,6 +6,7 @@ import { defineCommand } from "citty";
 import { LogLevels, consola } from "consola";
 import { resolve } from "pathe";
 import { startUnbundledServer } from "../../../build/unbundled/serve.ts";
+import { installShutdownSignals, registerShutdownSignalAction } from "../../../utils/shutdown.ts";
 import { fetchDevServer, findDevServer } from "./_dev.ts";
 import { type FetchOptions, createFetchRequest, fetchArgs, parseFetchArgs } from "./_request.ts";
 
@@ -32,13 +33,14 @@ export default defineCommand({
 
     let exitCode = 0;
     const abort = new AbortController();
-    for (const signal of ["SIGINT", "SIGTERM"] as const) {
-      // Once, so that a second signal exits right away
-      process.once(signal, () => {
+    registerShutdownSignalAction(
+      (signal) => {
         exitCode = signal === "SIGINT" ? 130 : 143;
         abort.abort();
-      });
-    }
+      },
+      { key: "fetch:abort" }
+    );
+    installShutdownSignals();
 
     // Server logs go to stderr, so that stdout only has the response
     const stdout = stdoutWriter();

@@ -4,6 +4,7 @@ import { colors } from "consola/utils";
 import { resolve } from "pathe";
 import { commonArgs } from "../common.ts";
 import { startUnbundledServer } from "../../build/unbundled/serve.ts";
+import { installShutdownSignals, registerShutdownAction } from "../../utils/shutdown.ts";
 import { runDev } from "./dev.ts";
 
 export default defineCommand({
@@ -59,12 +60,14 @@ export default defineCommand({
       `Serving server sources in production mode ${colors.gray("(use --dev to watch for changes)")}`
     );
 
-    for (const signal of ["SIGINT", "SIGTERM"] as const) {
-      process.once(signal, async () => {
+    registerShutdownAction(
+      async () => {
         closing = true;
         await server.close();
         process.exit(0);
-      });
-    }
+      },
+      { key: "serve:close" }
+    );
+    installShutdownSignals();
   },
 });
