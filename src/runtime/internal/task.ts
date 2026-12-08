@@ -7,9 +7,22 @@ import type {
   TaskEvent,
   TaskPayload,
   TaskResult,
+  TaskRunResponse,
+  TaskStatus,
 } from "nitro/types";
 import { useNitroApp, useNitroHooks } from "./app.ts";
-import { scheduledTasks, scheduleRunner, tasks } from "#nitro/virtual/tasks";
+import {
+  createTaskLockStore,
+  taskLock as taskLockConfig,
+  scheduledTasks,
+  scheduleRunner,
+  tasks,
+} from "#nitro/virtual/tasks";
+import {
+  createTaskCoordinator,
+  resolveTaskLockRuntimeConfig,
+  type TaskCoordinator,
+} from "./task-coordinator.ts";
 
 /** @experimental */
 export function defineTask<RT = unknown>(def: Task<RT>): Task<RT> {
@@ -21,16 +34,52 @@ export function defineTask<RT = unknown>(def: Task<RT>): Task<RT> {
   return def;
 }
 
-const __runningTasks__: { [name: string]: Promise<TaskResult<any>> | undefined } = {};
+const __runningTasks__: { [name: string]: Promise<TaskRunResponse<any>> | undefined } = {};
 let __shutdownWaitUntil__: NitroShutdownContext["waitUntil"] | undefined;
+let __taskCoordinator__: TaskCoordinator | undefined;
+
+function getTaskCoordinator(): TaskCoordinator {
+  if (__taskCoordinator__) {
+    return __taskCoordinator__;
+  }
+  const config = resolveTaskLockRuntimeConfig(taskLockConfig);
+  if (config.enabled) {
+    const store = createTaskLockStore(config.storage);
+    __taskCoordinator__ = createTaskCoordinator({
+      store,
+      shared: config.shared && store !== null,
+      prefix: config.prefix,
+      ttl: config.ttl,
+      renewInterval: config.renewInterval,
+    });
+    return __taskCoordinator__;
+  }
+  __taskCoordinator__ = createTaskCoordinator({
+    store: null,
+    shared: false,
+    prefix: config.prefix,
+    ttl: config.ttl,
+    renewInterval: config.renewInterval,
+  });
+  return __taskCoordinator__;
+}
 
 /** @experimental */
 export async function runTask<RT = unknown>(
   name: string,
-  { payload = {}, context = {} }: { payload?: TaskPayload; context?: TaskContext } = {}
-): Promise<TaskResult<RT>> {
+  {
+    payload = {},
+    context = {},
+    trigger,
+  }: {
+    payload?: TaskPayload;
+    context?: TaskContext;
+    /** Source label used in the lease/status record (e.g. `"schedule"`, `"api"`). */
+    trigger?: string;
+  } = {}
+): Promise<TaskRunResponse<RT>> {
   if (__runningTasks__[name]) {
-    return __runningTasks__[name];
+    return __runningTasks__[name] as Promise<TaskRunResponse<RT>>;
   }
 
   if (!(name in tasks)) {
@@ -48,7 +97,16 @@ export async function runTask<RT = unknown>(
   }
 
   const taskEvent: TaskEvent = { name, payload, context };
-  const running = tasks[name].resolve().then((handler) => (handler as Task<RT>).run(taskEvent));
+  const coordinator = getTaskCoordinator();
+  const running = tasks[name]
+    .resolve()
+    .then((handler) =>
+      coordinator.execute<RT>(
+        name,
+        () => (handler as Task<RT>).run(taskEvent),
+        trigger ? { trigger } : undefined
+      )
+    );
   __runningTasks__[name] = running;
   __shutdownWaitUntil__?.(running.catch(() => {}));
 
@@ -57,6 +115,25 @@ export async function runTask<RT = unknown>(
   } finally {
     delete __runningTasks__[name];
   }
+}
+
+/**
+ * Returns the separated running-lease and last-run status of one task.
+ *
+ * @experimental
+ */
+export async function getTaskStatus(name: string): Promise<TaskStatus> {
+  return getTaskCoordinator().getStatus(name);
+}
+
+/**
+ * Returns statuses for the given task names (defaults to every registered task
+ * when called from the tasks list route).
+ *
+ * @experimental
+ */
+export async function getTasksStatus(names?: string[]): Promise<Record<string, TaskStatus>> {
+  return getTaskCoordinator().getStatuses(names);
 }
 
 /**
@@ -109,6 +186,7 @@ export function startScheduleRunner({
             runTask(name, {
               payload,
               context: { waitUntil },
+              trigger: "schedule",
             }).catch((error) => {
               console.error(`Error while running scheduled task "${name}"`, error);
             })

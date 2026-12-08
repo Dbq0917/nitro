@@ -34,6 +34,15 @@ vi.mock("#nitro/virtual/tasks", () => ({
     { cron: "*/5 * * * *", tasks: ["test"] },
     { cron: "*/10 * * * *", tasks: ["test"] },
   ],
+  taskLock: {
+    enabled: false,
+    shared: false,
+    storage: "tasks",
+    prefix: "_nitro/tasks",
+    ttl: 135_000,
+    renewInterval: 45_000,
+  },
+  createTaskLockStore: () => null,
   get scheduleRunner() {
     return virtualTasks.scheduleRunner;
   },
@@ -291,6 +300,23 @@ describe("#nitro/virtual/tasks", () => {
     expect(code).toContain(
       `export const scheduledTasks = [{"cron":"* * * * *","tasks":["test"]}];`
     );
+  });
+
+  it("emits a process-only lock store when no shared KV mount is configured", () => {
+    const code = render({});
+    expect(code).toContain('"shared":false');
+    expect(code).toContain('"renewInterval":45000');
+    expect(code).toContain("export const createTaskLockStore = () => null;");
+    expect(code).not.toContain("task-lock-kv");
+  });
+
+  it("wires the KV lock adapter for a shared tasks mount", () => {
+    const code = render({ kv: { tasks: { driver: "redis", host: "redis.example.com" } } });
+    expect(code).toContain('"shared":true');
+    expect(code).toContain(
+      'export { createTaskLockKVStore as createTaskLockStore } from "#nitro/runtime/task-lock-kv";'
+    );
+    expect(code).not.toContain("export const createTaskLockStore = () => null;");
   });
 });
 

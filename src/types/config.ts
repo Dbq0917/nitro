@@ -30,6 +30,7 @@ import type { Nitro, NitroFrameworkInfo } from "./nitro.ts";
 import type { NitroOpenAPIConfig } from "./openapi.ts";
 export type { NitroOpenAPIConfig } from "./openapi.ts";
 import type { NitroPreset } from "./preset.ts";
+import type { TaskLockConfig } from "./runtime/task.ts";
 import type {
   BunConfig,
   NitroBuildPluginOption,
@@ -531,6 +532,22 @@ export interface NitroOptions extends PresetOptions {
      */
     runner?: boolean;
   };
+
+  /**
+   * Coordination for task runs: cross-instance mutual exclusion via shared KV
+   * storage, renewable leases for long tasks, crash recovery through TTL and
+   * separated running/last-run status.
+   *
+   * Cross-instance locking is active only when the configured `taskLock.storage`
+   * KV mount (default `tasks`) uses a shared driver such as Redis. Without one,
+   * tasks run with the built-in per-process single-flight deduplication and the
+   * status reports `scope: "process"`.
+   *
+   * @experimental
+   *
+   * @see https://nitro.build/docs/tasks#task-locking
+   */
+  taskLock: TaskLockConfig;
 
   /**
    * Virtual module definitions.

@@ -28,4 +28,4 @@ export type { DeployOptions } from "./deploy.ts";
 export { prerender } from "./prerender/prerender.ts";
 
 // Tasks API
-export { runTask, listTasks } from "./task.ts";
+export { runTask, listTasks, getTaskStatus, listTaskStatuses } from "./task.ts";

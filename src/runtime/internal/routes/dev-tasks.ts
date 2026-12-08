@@ -1,5 +1,5 @@
 import { H3, type H3Event } from "h3";
-import { runTask } from "../task.ts";
+import { getTasksStatus, getTaskStatus, runTask } from "../task.ts";
 
 import { scheduledTasks, tasks } from "#nitro/virtual/tasks";
 
@@ -16,6 +16,7 @@ const taskHandler = async (event: H3Event) => {
       ...(event.req.runtime?.cloudflare && { cloudflare: event.req.runtime.cloudflare }),
     },
     payload,
+    trigger: "api",
   });
 };
 
@@ -27,10 +28,16 @@ const app: H3 = new H3()
         return [name, { description: _task?.meta?.description }];
       })
     );
+    const statuses = await getTasksStatus(Object.keys(tasks)).catch(() => ({}));
     return {
       tasks: Object.fromEntries(_tasks),
       scheduledTasks,
+      statuses,
     };
+  })
+  .get("/_nitro/tasks/:name/status", async (event) => {
+    const name = event.context.params?.name;
+    return await getTaskStatus(name!);
   })
   .get("/_nitro/tasks/:name", taskHandler)
   .post("/_nitro/tasks/:name", taskHandler);

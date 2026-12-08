@@ -8,5 +8,6 @@ export default defineCommand({
   subCommands: {
     list: () => import("./list.ts").then((r) => r.default),
     run: () => import("./run.ts").then((r) => r.default),
+    status: () => import("./status.ts").then((r) => r.default),
   },
 });

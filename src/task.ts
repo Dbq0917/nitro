@@ -6,13 +6,20 @@ import { withBase, withQuery } from "ufo";
 
 import type { QueryObject } from "ufo";
 import type { RequestOptions } from "node:http";
-import type { NitroBuildInfo, TaskEvent, TaskMeta, TaskRunnerOptions } from "nitro/types";
+import type {
+  NitroBuildInfo,
+  TaskEvent,
+  TaskMeta,
+  TaskRunnerOptions,
+  TaskRunResponse,
+  TaskStatus,
+} from "nitro/types";
 
 /** @experimental */
 export async function runTask(
   taskEvent: TaskEvent,
   opts?: TaskRunnerOptions
-): Promise<{ result: unknown }> {
+): Promise<TaskRunResponse> {
   const ctx = await _getTasksContext(opts);
   const result = await ctx.devFetch(`/_nitro/tasks/${taskEvent.name}`, {
     method: "POST",
@@ -28,6 +35,31 @@ export async function listTasks(opts?: TaskRunnerOptions) {
     tasks: Record<string, { meta: TaskMeta }>;
   };
   return res.tasks;
+}
+
+/**
+ * Fetches the separated running/last-run status of one task from the dev server.
+ *
+ * @experimental
+ */
+export async function getTaskStatus(name: string, opts?: TaskRunnerOptions): Promise<TaskStatus> {
+  const ctx = await _getTasksContext(opts, { defaultTimeout: 30_000 });
+  return (await ctx.devFetch(`/_nitro/tasks/${name}/status`)) as TaskStatus;
+}
+
+/**
+ * Fetches the statuses of every registered task from the dev server.
+ *
+ * @experimental
+ */
+export async function listTaskStatuses(
+  opts?: TaskRunnerOptions
+): Promise<Record<string, TaskStatus>> {
+  const ctx = await _getTasksContext(opts, { defaultTimeout: 30_000 });
+  const res = (await ctx.devFetch("/_nitro/tasks")) as {
+    statuses?: Record<string, TaskStatus>;
+  };
+  return res.statuses ?? {};
 }
 
 // --- module internal ---

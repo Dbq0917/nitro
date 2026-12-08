@@ -71,6 +71,13 @@ describeIf(supported, "nitro:preset:nitro-dev", async () => {
               expect.objectContaining({ cron: "* * * * *", tasks: ["test"] }),
             ])
           );
+          expect(data.statuses).toBeTypeOf("object");
+          expect(data.statuses["db:migrate"]).toMatchObject({
+            name: "db:migrate",
+            scope: "process",
+            running: null,
+            lastRun: null,
+          });
         });
 
         it("GET /_nitro/tasks/:name runs a task", async () => {
@@ -107,6 +114,69 @@ describeIf(supported, "nitro:preset:nitro-dev", async () => {
           expect(status).toBe(200);
           expect(data.result.payload.key).toBe("value");
         });
+
+        it("separates the currently running task from the last completed run", async () => {
+          const run = callHandler({
+            url: "/_nitro/tasks/lock-hold",
+            method: "POST",
+            body: JSON.stringify({ payload: { hold: 1500 } }),
+          });
+
+          let running: any = null;
+          const deadline = Date.now() + 8000;
+          while (Date.now() < deadline && !running) {
+            const { data } = await callHandler({ url: "/_nitro/tasks/lock-hold/status" });
+            running = data?.running ?? null;
+            if (!running) {
+              await new Promise((resolve) => setTimeout(resolve, 40));
+            }
+          }
+
+          expect(running).not.toBeNull();
+          expect(running.name).toBe("lock-hold");
+          expect(typeof running.startedAt).toBe("number");
+          expect(typeof running.startedAtISO).toBe("string");
+          expect(running.startedAtISO).toBe(new Date(running.startedAt).toISOString());
+
+          const whileRunning = await callHandler({
+            url: "/_nitro/tasks/lock-hold/status",
+          });
+          expect(whileRunning.status).toBe(200);
+          expect(whileRunning.data.running).toMatchObject({ name: "lock-hold" });
+          expect(whileRunning.data.lastRun).toBeNull();
+
+          const completed = await run;
+          expect(completed.status).toBe(200);
+          expect(completed.data.result.held).toBe(1500);
+
+          const afterRun = await callHandler({ url: "/_nitro/tasks/lock-hold/status" });
+          expect(afterRun.data.running).toBeNull();
+          expect(afterRun.data.lastRun).toMatchObject({
+            name: "lock-hold",
+            status: "succeeded",
+          });
+          expect(afterRun.data.lastRun.durationMs).toBeGreaterThanOrEqual(1000);
+        }, 20_000);
+
+        it("dedupes two concurrent clicks in the same process into one run", async () => {
+          const [first, second] = await Promise.all([
+            callHandler({
+              url: "/_nitro/tasks/lock-count",
+              method: "POST",
+              body: JSON.stringify({ payload: { hold: 600 } }),
+            }),
+            callHandler({
+              url: "/_nitro/tasks/lock-count",
+              method: "POST",
+              body: JSON.stringify({ payload: { hold: 600 } }),
+            }),
+          ]);
+
+          expect(first.status).toBe(200);
+          expect(second.status).toBe(200);
+          expect(first.data).toEqual(second.data);
+          expect(first.data.result.runs).toBe(1);
+        }, 20_000);
       });
 
       describe("dev error page recovery", () => {

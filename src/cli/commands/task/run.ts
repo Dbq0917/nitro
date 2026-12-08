@@ -35,7 +35,7 @@ export default defineCommand({
       payload = undefined;
     }
     try {
-      const { result } = await runTask(
+      const outcome = await runTask(
         {
           name: args.name,
           context: {},
@@ -46,7 +46,22 @@ export default defineCommand({
           buildDir: options?.buildDir || ".nitro",
         }
       );
-      consola.success("Result:", result);
+      if (outcome.status === "running" && outcome.running) {
+        const { running } = outcome;
+        const startedAt = new Date(running.startedAt).toLocaleString();
+        consola.info(
+          `Task \`${args.name}\` is already running since ${startedAt} (${Math.round(
+            running.elapsedMs / 1000
+          )}s elapsed)${running.trigger ? `, triggered by ${running.trigger}` : ""} on ${
+            running.instanceId
+          }.`
+        );
+        consola.info(
+          `No second run was started. Use \`nitro task status ${args.name}\` to check it.`
+        );
+        return;
+      }
+      consola.success("Result:", outcome.result);
     } catch (error) {
       consola.error(`Failed to run task \`${args.name}\`: ${error}`);
       process.exit(1); // eslint-disable-line unicorn/no-process-exit
